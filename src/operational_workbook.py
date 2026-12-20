@@ -10,7 +10,7 @@ import zipfile
 from xml.etree import ElementTree as ET
 
 from src.clipping import canonical_url
-from src.excel_homologation import MONTHS, MONTH_HEADERS
+from src.excel_homologation import MONTHS, MONTH_HEADERS, REVIEW_HEADERS
 
 MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -473,6 +473,105 @@ def append_month_rows(workbook_bytes: bytes, month_rows: dict[str, list[list[obj
         "production_enabled": False,
         "credentials_persisted": False,
         "tokens_persisted": False,
+        "secrets_captured": False,
+    }
+    return AppendResult(output, evidence)
+
+
+REVIEW_HEADER_KEYS = tuple(_header_key(h) for h in REVIEW_HEADERS)
+
+
+def append_review_rows(workbook_bytes: bytes, review_rows: list[list[object]]) -> AppendResult:
+    """Anexa itens à aba Revisao da cópia local, sem duplicar por chave ou link.
+
+    Fail-closed: aba ausente ou cabeçalho divergente bloqueia sem escrever.
+    Sem itens novos, devolve os bytes originais (replay byte-idêntico).
+    """
+    if not zipfile.is_zipfile(io.BytesIO(workbook_bytes)):
+        raise OperationalWorkbookError("arquivo não é XLSX válido")
+    with zipfile.ZipFile(io.BytesIO(workbook_bytes), "r") as archive:
+        files = {name: archive.read(name) for name in archive.namelist()}
+    if not {"xl/workbook.xml", "xl/_rels/workbook.xml.rels"}.issubset(files):
+        raise OperationalWorkbookError("pacote XLSX incompleto")
+    shared = _shared_strings(files)
+    sheet_path = _workbook_sheets(files).get("Revisao")
+    if not sheet_path or sheet_path not in files:
+        raise OperationalWorkbookError("aba Revisao ausente na cópia local")
+    root = ET.fromstring(files[sheet_path])
+    sheet_data = root.find(f"{{{MAIN_NS}}}sheetData")
+    if sheet_data is None:
+        raise OperationalWorkbookError("aba Revisao sem sheetData")
+    header_row = None
+    for row in list(sheet_data)[:30]:
+        cells = _row_cells(row)
+        keys = tuple(_header_key(_cell_text(cells.get(i), shared)) for i in range(1, 7))
+        if keys == REVIEW_HEADER_KEYS:
+            header_row = int(row.get("r", "0"))
+            break
+    if header_row is None:
+        raise OperationalWorkbookError("cabeçalho da aba Revisao incompatível")
+    hyperlinks = _sheet_hyperlinks(files, sheet_path, root)
+    existing_keys: set[str] = set()
+    existing_links: set[str] = set()
+    last_row = header_row
+    for row in sheet_data.findall(f"{{{MAIN_NS}}}row"):
+        row_num = int(row.get("r", "0"))
+        last_row = max(last_row, row_num)
+        if row_num <= header_row:
+            continue
+        cells = _row_cells(row)
+        key = _cell_text(cells.get(6), shared).strip()
+        if key:
+            existing_keys.add(key)
+        link_cell = cells.get(5)
+        ref = "" if link_cell is None else link_cell.get("r", "")
+        link = _canonical_or_raw(hyperlinks.get(ref) or _cell_text(link_cell, shared))
+        if link:
+            existing_links.add(link)
+    appended = 0
+    duplicates = 0
+    for values in review_rows:
+        if len(values) != 6:
+            raise OperationalWorkbookError("linha de revisão deve ter exatamente 6 colunas")
+        link = _canonical_or_raw(str(values[4] or ""))
+        key = str(values[5] or "").strip()
+        if not link or not key:
+            raise OperationalWorkbookError("linha de revisão sem LINK ou IDEMPOTENCY_KEY")
+        if key in existing_keys or link in existing_links:
+            duplicates += 1
+            continue
+        last_row += 1
+        row = ET.Element(f"{{{MAIN_NS}}}row", {"r": str(last_row)})
+        for col, value in enumerate(values, start=1):
+            row.append(_inline_cell(f"{_col_name(col)}{last_row}", value, None))
+        sheet_data.append(row)
+        _append_hyperlink(files, sheet_path, root, f"E{last_row}", str(values[4]))
+        existing_keys.add(key)
+        existing_links.add(link)
+        appended += 1
+    if appended == 0:
+        output = workbook_bytes
+    else:
+        dimension = root.find(f"{{{MAIN_NS}}}dimension")
+        if dimension is not None:
+            start = dimension.get("ref", "A1:F1").split(":", 1)[0]
+            dimension.set("ref", f"{start}:F{last_row}")
+        auto_filter = root.find(f"{{{MAIN_NS}}}autoFilter")
+        if auto_filter is not None:
+            auto_filter.set("ref", f"A{header_row}:F{last_row}")
+        files[sheet_path] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        output = _serialize_zip(workbook_bytes, files)
+    evidence = {
+        "status": "PASS",
+        "contract": "clipping-review-append/1.0.0",
+        "input_sha256": _digest(workbook_bytes),
+        "output_sha256": _digest(output),
+        "appended_count": appended,
+        "duplicate_count": duplicates,
+        "no_op": appended == 0,
+        "scheduled": False,
+        "production_enabled": False,
+        "credentials_persisted": False,
         "secrets_captured": False,
     }
     return AppendResult(output, evidence)
