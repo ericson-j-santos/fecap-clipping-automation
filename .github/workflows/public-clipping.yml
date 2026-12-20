@@ -1,7 +1,8 @@
 name: FECAP Public Clipping
 
 # Agendamento PROPOSTO. Este arquivo só vira workflow ativo quando for
-# copiado para .github/workflows/public-clipping.yml por ação humana.
+# copiado para .github/workflows/public-clipping.yml na main, após merge
+# autorizado. Sem segredos: coleta pública GDELT, cópia local em artefato.
 on:
   workflow_dispatch:
   schedule:
