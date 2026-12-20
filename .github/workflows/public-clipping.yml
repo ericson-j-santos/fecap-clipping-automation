@@ -1,0 +1,56 @@
+name: FECAP Public Clipping
+
+# Agendamento PROPOSTO. Este arquivo só vira workflow ativo quando for
+# copiado para .github/workflows/public-clipping.yml por ação humana.
+on:
+  workflow_dispatch:
+  schedule:
+    # Segunda a sexta, 08:00 America/Sao_Paulo (11:00 UTC).
+    - cron: '0 11 * * 1-5'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fecap-public-clipping
+  cancel-in-progress: false
+
+jobs:
+  public-clipping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout da main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Restaurar cópia local da execução anterior
+        uses: actions/cache@v4
+        with:
+          path: data/private/Clipping_2026-copia-local.xlsx
+          key: fecap-public-clipping-copy-${{ github.run_id }}
+          restore-keys: |
+            fecap-public-clipping-copy-
+      - name: Coletar, classificar e atualizar a cópia local
+        run: >
+          python scripts/run_public_clipping.py
+          --once
+          --days 7
+          --workbook-copy data/private/Clipping_2026-copia-local.xlsx
+          --evidence evidence/private/public-clipping-run.json
+          --correlation-id "public-clipping-${{ github.run_id }}-${{ github.run_attempt }}"
+      - name: Publicar cópia local e evidência
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: fecap-public-clipping-${{ github.run_id }}
+          path: |
+            data/private/Clipping_2026-copia-local.xlsx
+            evidence/private/public-clipping-run.json
+          if-no-files-found: warn
+          retention-days: 30
